@@ -337,6 +337,7 @@ helium/settings/web-push-settings.patch
 helium/settings/ui-density-settings.patch
 helium/settings/simplify-side-panel-position.patch
 helium/settings/drm-settings.patch
+helium/settings/reduced-motion.patch
 helium/settings/containers-page.patch
 helium/settings/remove-unusable-settings.patch
 helium/settings/private-sync-page.patch

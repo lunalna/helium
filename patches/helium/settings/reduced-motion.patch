@@ -1,0 +1,231 @@
+--- a/chrome/common/pref_names.h
++++ b/chrome/common/pref_names.h
+@@ -653,6 +653,9 @@
+ // An enum (HeliumUiDensity) local state pref that controls the size of the
+ // browser UI. Changes apply after a relaunch.
+ inline constexpr char kHeliumUiDensity[] = "helium.browser.ui_density";
++
++// Reduced motion for the browser and websites: 0 = system, 1 = on, 2 = off.
++inline constexpr char kHeliumReducedMotion[] = "helium.browser.reduced_motion";
+ 
+ // base::Time containing time at which the default browser infobar was last
+ // dismissed by the user.
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -95,6 +95,7 @@
+   registry->RegisterTimePref(prefs::kDefaultBrowserFirstShownTime,
+                              base::Time());
+   registry->RegisterBooleanPref(prefs::kHeliumDefaultBrowserRejected, false);
++  registry->RegisterIntegerPref(prefs::kHeliumReducedMotion, 0);
+   registry->RegisterIntegerPref(prefs::kHeliumUiDensity,
+                                 std::to_underlying(HeliumUiDensity::kDefault));
+ 
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -675,6 +675,8 @@
+   // Accessibility.
+   (*s_allowlist)[::prefs::kAccessibilityImageLabelsEnabled] =
+       settings_api::PrefType::kBoolean;
++  (*s_allowlist)[::prefs::kHeliumReducedMotion] =
++      settings_api::PrefType::kNumber;
+   (*s_allowlist)[::prefs::kHeliumUiDensity] = settings_api::PrefType::kNumber;
+   (*s_allowlist)[::prefs::kAccessibilityCaptionsTextSize] =
+       settings_api::PrefType::kString;
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -1462,6 +1462,7 @@
+     "//ui/base:ozone_buildflags",
+     "//ui/display/util",
+     "//ui/events/blink:blink_features",
++    "//ui/gfx/animation",
+     "//ui/gl:buildflags",
+     "//ui/message_center",
+     "//ui/webui",
+--- a/chrome/browser/browser_process_impl.cc
++++ b/chrome/browser/browser_process_impl.cc
+@@ -170,6 +170,7 @@
+ #include "ui/base/l10n/l10n_util.h"
+ #include "ui/base/ui_base_features.h"
+ #include "ui/base/unowned_user_data/unowned_user_data_host.h"
++#include "ui/gfx/animation/animation.h"
+ #include "ui/webui/buildflags.h"
+ 
+ #if BUILDFLAG(IS_WIN)
+@@ -527,6 +528,15 @@
+ 
+   MigrateObsoleteLocalStatePrefs(local_state());
+   pref_change_registrar_.Init(local_state());
++  auto update_reduced_motion = base::BindRepeating(
++      [](PrefService* state) {
++        const int mode = state->GetInteger(prefs::kHeliumReducedMotion);
++        gfx::Animation::SetReducedMotionOverride(
++            mode == 0 ? std::nullopt : std::optional<bool>(mode == 1));
++      },
++      base::Unretained(local_state()));
++  update_reduced_motion.Run();
++  pref_change_registrar_.Add(prefs::kHeliumReducedMotion, update_reduced_motion);
+   pref_change_registrar_.Add(
+       prefs::kHeliumProtectedContentEnabled,
+       base::BindRepeating(&helium::OnProtectedContentChanged));
+--- a/chrome/browser/ui/prefs/pref_watcher.cc
++++ b/chrome/browser/ui/prefs/pref_watcher.cc
+@@ -182,6 +182,8 @@
+   // LocalState can be NULL in tests.
+   if (g_browser_process->local_state()) {
+     local_state_pref_change_registrar_.Init(g_browser_process->local_state());
++    local_state_pref_change_registrar_.Add(prefs::kHeliumReducedMotion,
++                                           webkit_callback);
+     local_state_pref_change_registrar_.Add(prefs::kAllowCrossOriginAuthPrompt,
+                                            renderer_callback);
+     local_state_pref_change_registrar_.Add(
+--- a/ui/gfx/animation/animation.h
++++ b/ui/gfx/animation/animation.h
+@@ -97,6 +97,10 @@
+   // process.
+   static bool ScrollAnimationsEnabledBySystem();
+ 
++  static void SetReducedMotionOverride(std::optional<bool> override_value) {
++    reduced_motion_override_ = override_value;
++  }
++
+   // Determines whether the user desires reduced motion based on platform APIs.
+   // Should only be called from the browser process, on the UI thread.
+   static bool PrefersReducedMotion();
+@@ -154,6 +158,9 @@
+   // Time we started at.
+   base::TimeTicks start_time_;
+ 
++  // Keep the system value up to date even while the user overrides it.
++  static std::optional<bool> reduced_motion_override_;
++
+   // Obtaining the PrefersReducedMotion system setting can be expensive, so it
+   // is cached in this boolean. A value of `std::nullopt` indicates that its
+   // value has not been queried from the platform yet.
+--- a/ui/gfx/animation/animation.cc
++++ b/ui/gfx/animation/animation.cc
+@@ -22,6 +22,8 @@
+ 
+ // static
+ std::optional<bool> Animation::prefers_reduced_motion_;
++
++std::optional<bool> Animation::reduced_motion_override_;
+ 
+ Animation::Animation(base::TimeDelta timer_interval)
+     : timer_interval_(timer_interval),
+@@ -105,8 +107,12 @@
+ }
+ 
+ bool Animation::ShouldRenderRichAnimation() {
+-  if (rich_animation_rendering_mode_ == RichAnimationRenderMode::PLATFORM)
++  if (rich_animation_rendering_mode_ == RichAnimationRenderMode::PLATFORM) {
++    if (reduced_motion_override_.has_value()) {
++      return !PrefersReducedMotion();
++    }
+     return ShouldRenderRichAnimationImpl();
++  }
+   return rich_animation_rendering_mode_ ==
+          RichAnimationRenderMode::FORCE_ENABLED;
+ }
+@@ -153,6 +159,10 @@
+     return false;
+   }
+ 
++  if (reduced_motion_override_.has_value()) {
++    return *reduced_motion_override_;
++  }
++
+   if (!prefers_reduced_motion_.has_value())
+     UpdatePrefersReducedMotion();
+   return prefers_reduced_motion_.value();
+--- a/ui/gfx/animation/animation_mac.mm
++++ b/ui/gfx/animation/animation_mac.mm
+@@ -18,6 +18,9 @@
+ 
+ // static
+ bool Animation::ScrollAnimationsEnabledBySystem() {
++  if (reduced_motion_override_.has_value()) {
++    return !PrefersReducedMotion();
++  }
+   // Because of sandboxing, OS settings should only be queried from the browser
+   // process.
+   DCHECK(base::CurrentUIThread::IsSet() || base::CurrentIOThread::IsSet());
+--- a/ui/gfx/animation/animation_linux.cc
++++ b/ui/gfx/animation/animation_linux.cc
+@@ -26,6 +26,9 @@
+ 
+ // static
+ bool Animation::ScrollAnimationsEnabledBySystem() {
++  if (reduced_motion_override_.has_value()) {
++    return !PrefersReducedMotion();
++  }
+   return AnimationsEnabled();
+ }
+ 
+--- a/chrome/app/settings_strings.grdp
++++ b/chrome/app/settings_strings.grdp
+@@ -303,6 +303,18 @@
+         Reset to default theme
+       </message>
+     </if>
++    <message name="IDS_SETTINGS_REDUCED_MOTION" desc="Controls reduced motion in the browser and on websites.">
++      Reduced motion
++    </message>
++    <message name="IDS_SETTINGS_REDUCED_MOTION_SYSTEM" desc="Use the operating system's reduced motion preference.">
++      Use system setting
++    </message>
++    <message name="IDS_SETTINGS_REDUCED_MOTION_ON" desc="Always request reduced motion.">
++      On
++    </message>
++    <message name="IDS_SETTINGS_REDUCED_MOTION_OFF" desc="Never request reduced motion.">
++      Off
++    </message>
+     <message name="IDS_SETTINGS_UI_DENSITY" desc="Label for the dropdown that controls the density of the browser UI, such as the size of tabs, toolbar buttons and the address bar.">
+       Interface density
+     </message>
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -294,6 +294,10 @@
+       {"uiDensity", IDS_SETTINGS_UI_DENSITY},
+       {"uiDensityDefault", IDS_SETTINGS_UI_DENSITY_DEFAULT},
+       {"uiDensitySpacious", IDS_SETTINGS_UI_DENSITY_SPACIOUS},
++      {"reducedMotion", IDS_SETTINGS_REDUCED_MOTION},
++      {"reducedMotionSystem", IDS_SETTINGS_REDUCED_MOTION_SYSTEM},
++      {"reducedMotionOn", IDS_SETTINGS_REDUCED_MOTION_ON},
++      {"reducedMotionOff", IDS_SETTINGS_REDUCED_MOTION_OFF},
+       {"pageColorsTitle", IDS_SETTINGS_PAGE_COLORS_TITLE},
+       {"pageColorsSubtitle", IDS_SETTINGS_PAGE_COLORS_SUBTITLE},
+       {"pageColorsOptionNoPreference",
+--- a/chrome/browser/resources/settings/a11y_page/a11y_page.ts
++++ b/chrome/browser/resources/settings/a11y_page/a11y_page.ts
+@@ -188,6 +188,13 @@
+       name: loadTimeData.getString('pageColorsOptionWhite'),
+     },
+   ];
++
++  protected readonly reducedMotionOptions_: DropdownMenuOptionList = [
++    {value: 0, name: loadTimeData.getString('reducedMotionSystem')},
++    {value: 1, name: loadTimeData.getString('reducedMotionOn')},
++    {value: 2, name: loadTimeData.getString('reducedMotionOff')},
++  ];
++
+   protected accessor uiDensityPref_:
+       chrome.settingsPrivate.PrefObject<number>|undefined = undefined;
+ 
+--- a/chrome/browser/resources/settings/a11y_page/a11y_page.html.ts
++++ b/chrome/browser/resources/settings/a11y_page/a11y_page.html.ts
+@@ -44,6 +44,15 @@
+       <settings-dropdown-menu id="uiDensity" label="$i18n{uiDensity}"
+           pref-key="helium.browser.ui_density"
+           .menuOptions="${this.uiDensityOptions_}">
++      </settings-dropdown-menu>
++    </div>
++    <div class="cr-row hr">
++      <div class="flex cr-padded-text" aria-hidden="true">
++        $i18n{reducedMotion}
++      </div>
++      <settings-dropdown-menu id="reducedMotion" label="$i18n{reducedMotion}"
++          pref-key="helium.browser.reduced_motion"
++          .menuOptions="${this.reducedMotionOptions_}">
+       </settings-dropdown-menu>
+     </div>
+     ${this.showPageColors_ ? html`
